@@ -2,9 +2,23 @@ package handler
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/cbellee/photo-api/internal/models"
 )
+
+func metadataValue(md map[string]string, key string) string {
+	if v, ok := md[key]; ok {
+		return v
+	}
+	if v, ok := md[strings.ToLower(key)]; ok {
+		return v
+	}
+	if v, ok := md[strings.ToUpper(key)]; ok {
+		return v
+	}
+	return ""
+}
 
 // BlobsToPhotos converts a slice of Blob models into a slice of Photo models.
 // It centralises the repeated mapping logic that was previously duplicated across
@@ -13,8 +27,8 @@ func BlobsToPhotos(blobs []models.Blob) []models.Photo {
 	photos := make([]models.Photo, 0, len(blobs))
 
 	for _, b := range blobs {
-		width, _ := strconv.ParseInt(b.MetaData["Width"], 10, 32)
-		height, _ := strconv.ParseInt(b.MetaData["Height"], 10, 32)
+		width, _ := strconv.ParseInt(metadataValue(b.MetaData, "Width"), 10, 32)
+		height, _ := strconv.ParseInt(metadataValue(b.MetaData, "Height"), 10, 32)
 
 		isDeleted, err := strconv.ParseBool(b.Tags["isDeleted"])
 		if err != nil {
@@ -44,7 +58,7 @@ func BlobsToPhotos(blobs []models.Blob) []models.Photo {
 			Album:           b.Tags["album"],
 			Collection:      b.Tags["collection"],
 			Description:     b.Tags["description"],
-			ExifData:        b.MetaData["ExifData"],
+			ExifData:        metadataValue(b.MetaData, "ExifData"),
 			IsDeleted:       isDeleted,
 			Orientation:     orientation,
 			AlbumImage:      albumImage,

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -85,6 +86,10 @@ func (h *Handler) Resize(ctx context.Context, in *common.BindingEvent) (out []by
 		return nil, fmt.Errorf("downloading blob %s: %w", ref.path, err)
 	}
 
+	// Event payloads may omit ContentType; detect it from the bytes so
+	// resize can still proceed for emulator-published events.
+	contentType := resolveImageContentType(evt.Data.ContentType, blobBytes)
+
 	// Fetch existing tags and metadata.
 	tags, err := h.store.GetBlobTags(ctx, ref.path, ref.container)
 	if err != nil {
@@ -94,9 +99,10 @@ func (h *Handler) Resize(ctx context.Context, in *common.BindingEvent) (out []by
 	if err != nil {
 		return nil, fmt.Errorf("getting blob metadata for %s: %w", ref.path, err)
 	}
+	metadata["ContentType"] = contentType
 
 	// Resize the image.
-	imgBytes, err := utils.ResizeImage(blobBytes, evt.Data.ContentType, ref.path, h.cfg.MaxImageHeight, h.cfg.MaxImageWidth)
+	imgBytes, err := utils.ResizeImage(blobBytes, contentType, ref.path, h.cfg.MaxImageHeight, h.cfg.MaxImageWidth)
 	if err != nil {
 		return nil, fmt.Errorf("resizing image %s: %w", ref.path, err)
 	}
@@ -114,7 +120,7 @@ func (h *Handler) Resize(ctx context.Context, in *common.BindingEvent) (out []by
 	metadata["Width"] = fmt.Sprint(imgCfg.Width)
 
 	// Save the resized image to the images container.
-	err = h.store.SaveBlob(ctx, bytes.NewReader(imgBytes), int64(len(imgBytes)), ref.path, h.cfg.ImagesContainerName, tags, metadata, evt.Data.ContentType)
+	err = h.store.SaveBlob(ctx, bytes.NewReader(imgBytes), int64(len(imgBytes)), ref.path, h.cfg.ImagesContainerName, tags, metadata, contentType)
 	if err != nil {
 		return nil, fmt.Errorf("saving resized blob %s: %w", ref.path, err)
 	}
@@ -141,6 +147,24 @@ func parseBlobRef(rawURL string) (blobRef, error) {
 		album:      parts[2],
 		path:       strings.Join(parts[1:], "/"),
 	}, nil
+}
+
+func resolveImageContentType(eventContentType string, blobBytes []byte) string {
+	if strings.HasPrefix(eventContentType, "image/") {
+		return eventContentType
+	}
+
+	detected := http.DetectContentType(blobBytes)
+	if strings.HasPrefix(detected, "image/") {
+		// Normalize jpeg aliases to what ResizeImage expects.
+		if detected == "image/jpg" {
+			return "image/jpeg"
+		}
+		return detected
+	}
+
+	// Let ResizeImage return the final unsupported format error.
+	return eventContentType
 }
 
 // logEvent writes structured debug information about the incoming event.

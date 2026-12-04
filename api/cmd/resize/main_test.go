@@ -19,6 +19,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestResolveImageContentType(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	img.Set(1, 1, color.RGBA{G: 255, A: 255})
+
+	buf := new(bytes.Buffer)
+	require.NoError(t, jpeg.Encode(buf, img, nil))
+
+	tests := []struct {
+		name     string
+		eventCT  string
+		payload  []byte
+		expected string
+	}{
+		{
+			name:     "uses event content type when present",
+			eventCT:  "image/png",
+			payload:  buf.Bytes(),
+			expected: "image/png",
+		},
+		{
+			name:     "detects jpeg when event content type missing",
+			eventCT:  "",
+			payload:  buf.Bytes(),
+			expected: "image/jpeg",
+		},
+		{
+			name:     "falls back when not image",
+			eventCT:  "",
+			payload:  []byte("not-an-image"),
+			expected: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := resolveImageContentType(tt.eventCT, tt.payload)
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
 // ── Test fixtures ───────────────────────────────────────────────────
 
 func testConfig() *Config {
