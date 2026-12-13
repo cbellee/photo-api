@@ -3,9 +3,24 @@ on:
   push:
     branches:
       - main
+      - 'feature/**'
+    tags:
+      - 'v*'
     paths:
       - "infra/**"
       - "api/**"
+      - "Dockerfile"
+      - "Dockerfile-resize"
+      - ".dockerignore"
+      - ".github/workflows/deploy-backend.yml"
+  pull_request:
+    paths:
+      - "infra/**"
+      - "api/**"
+      - "Dockerfile"
+      - "Dockerfile-resize"
+      - ".dockerignore"
+      - ".github/workflows/deploy-backend.yml"
   workflow_dispatch:
 
 permissions: 
@@ -21,34 +36,54 @@ env:
   RESIZE_API_NAME: 'resize'
   RESIZE_API_PORT: 8080
   DOMAIN_NAME: 'bellee.net'
-  VERSION: 1.0.0
   
 jobs:
   gen-image-names-job:
     runs-on: ubuntu-latest
     outputs:
-      sha: ${{ steps.short-sha.outputs.sha }}
       photoApiImage: ${{ steps.gen-image-names.outputs.photoApiImage }}
       resizeApiImage: ${{ steps.gen-image-names.outputs.resizeApiImage }}
+      aliasTag: ${{ steps.gen-image-names.outputs.aliasTag }}
+      photoApiAlias: ${{ steps.gen-image-names.outputs.photoApiAlias }}
+      resizeApiAlias: ${{ steps.gen-image-names.outputs.resizeApiAlias }}
     steps:
       - name: checkout-code
         id: checkout-code
         uses: actions/checkout@main
 
-      - name: short-sha
-        id: short-sha
-        run: |
-            echo "sha: sha=$(git rev-parse --short HEAD)"
-            echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-            echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-
       - name: gen-image-names
         id: gen-image-names
         run: |
-          echo "photoApiImage: ghcr.io/${GITHUB_REPOSITORY_OWNER}/${{ env.PHOTO_API_NAME }}:${{ env.VERSION }}-$sha"
-          echo "photoApiImage=ghcr.io/${GITHUB_REPOSITORY_OWNER}/${{ env.PHOTO_API_NAME }}:${{ env.VERSION }}-$sha" >> $GITHUB_OUTPUT
-          echo "resizeApiImage: ghcr.io/${GITHUB_REPOSITORY_OWNER}/${{ env.RESIZE_API_NAME }}:${{ env.VERSION }}-$sha"
-          echo "resizeApiImage=ghcr.io/${GITHUB_REPOSITORY_OWNER}/${{ env.RESIZE_API_NAME }}:${{ env.VERSION }}-$sha" >> $GITHUB_OUTPUT
+          sha="$(git rev-parse HEAD)"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tags must use vMAJOR.MINOR.PATCH"
+              exit 1
+            fi
+            tag="${GITHUB_REF_NAME#v}"
+            alias_tag="sha-${sha}"
+          elif [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            tag="sha-${sha}"
+            alias_tag="latest"
+          else
+            branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+            branch_tag="$(printf '%s' "${branch,,}" | sed -E 's/[^a-z0-9_.-]+/-/g; s/^[.-]+//; s/^(.{1,80}).*/\1/')"
+            if [[ -z "$branch_tag" ]]; then
+              echo "::error::Branch name does not produce a valid container tag"
+              exit 1
+            fi
+            if [[ "$branch_tag" == "latest" || "$branch_tag" == sha-* || "$branch_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              branch_tag="branch-${branch_tag}"
+            fi
+            tag="${branch_tag}-${sha}"
+            alias_tag="$branch_tag"
+          fi
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "aliasTag=${alias_tag}" >> "$GITHUB_OUTPUT"
+          echo "photoApiImage=ghcr.io/${owner}/${PHOTO_API_NAME}:${tag}" >> "$GITHUB_OUTPUT"
+          echo "resizeApiImage=ghcr.io/${owner}/${RESIZE_API_NAME}:${tag}" >> "$GITHUB_OUTPUT"
+          echo "photoApiAlias=ghcr.io/${owner}/${PHOTO_API_NAME}:${alias_tag}" >> "$GITHUB_OUTPUT"
+          echo "resizeApiAlias=ghcr.io/${owner}/${RESIZE_API_NAME}:${alias_tag}" >> "$GITHUB_OUTPUT"
 
   test-job:
     runs-on: ubuntu-latest
@@ -70,12 +105,15 @@ jobs:
   build-photo-api-job:
     runs-on: ubuntu-latest
     needs: [gen-image-names-job, test-job]
+    outputs:
+      image: ${{ steps.image-reference.outputs.image }}
     steps:
       - name: checkout-code
         id: checkout-code
         uses: actions/checkout@main
 
       - name: login-ghcr
+        if: github.event_name != 'pull_request'
         id: login-ghcr
         uses: docker/login-action@v3
         with:
@@ -83,18 +121,35 @@ jobs:
           username: ${{github.actor}}
           password: ${{secrets.GITHUB_TOKEN}}
 
-      - name: build-and-push-image
-        run: |
-            docker build --tag "${{ needs.gen-image-names-job.outputs.photoApiImage }}" \
-            --build-arg SERVICE_NAME=${{ env.PHOTO_API_NAME }} \
-            --build-arg SERVICE_PORT=${{ env.PHOTO_API_PORT }} \
-            -f ./Dockerfile .
+      - name: Build and publish
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          build-args: |
+            SERVICE_NAME=${{ env.PHOTO_API_NAME }}
+            SERVICE_PORT=${{ env.PHOTO_API_PORT }}
+          tags: |
+            ${{ needs.gen-image-names-job.outputs.photoApiImage }}
+            ${{ needs.gen-image-names-job.outputs.photoApiAlias }}
 
-            docker push "${{ needs.gen-image-names-job.outputs.photoApiImage }}"
+      - name: Record immutable image reference
+        id: image-reference
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ needs.gen-image-names-job.outputs.photoApiImage }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "image=${IMAGE%:*}@${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Photo image: \`${IMAGE%:*}@${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
 
   build-resize-api-job:
     runs-on: ubuntu-latest
     needs: [gen-image-names-job, test-job]
+    outputs:
+      image: ${{ steps.image-reference.outputs.image }}
     steps:
       - name: checkout-code
         id: checkout-code
@@ -106,6 +161,7 @@ jobs:
             docker run --rm --network none resize-api-tests
 
       - name: login-ghcr
+        if: github.event_name != 'pull_request'
         id: login-ghcr
         uses: docker/login-action@v3
         with:
@@ -113,14 +169,29 @@ jobs:
           username: ${{github.actor}}
           password: ${{secrets.GITHUB_TOKEN}}
 
-      - name: build-and-push-image
-        run: |
-            docker build --tag "${{ needs.gen-image-names-job.outputs.resizeApiImage }}" \
-            --build-arg SERVICE_NAME=${{ env.RESIZE_API_NAME }} \
-            --build-arg SERVICE_PORT=${{ env.RESIZE_API_PORT }} \
-            -f ./Dockerfile-resize .
+      - name: Build and publish
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile-resize
+          push: ${{ github.event_name != 'pull_request' }}
+          build-args: |
+            SERVICE_NAME=${{ env.RESIZE_API_NAME }}
+            SERVICE_PORT=${{ env.RESIZE_API_PORT }}
+          tags: |
+            ${{ needs.gen-image-names-job.outputs.resizeApiImage }}
+            ${{ needs.gen-image-names-job.outputs.resizeApiAlias }}
 
-            docker push "${{ needs.gen-image-names-job.outputs.resizeApiImage }}"
+      - name: Record immutable image reference
+        id: image-reference
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ needs.gen-image-names-job.outputs.resizeApiImage }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "image=${IMAGE%:*}@${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Resize image: \`${IMAGE%:*}@${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
 
   deploy-to-staging:
     uses: cbellee/photo-api/.github/workflows/deploy-backend-template.yml@main
@@ -144,9 +215,9 @@ jobs:
       photo-api-port: 8080
       resize-api-name: resize
       resize-api-port: 8080
-      photo-api-image: ${{ needs.gen-image-names-job.outputs.photoApiImage }}
-      resize-api-image: ${{ needs.gen-image-names-job.outputs.resizeApiImage }}
-      version: 1.0.0
+      photo-api-image: ${{ needs.build-photo-api-job.outputs.image }}
+      resize-api-image: ${{ needs.build-resize-api-job.outputs.image }}
+      version: ${{ github.sha }}
 
   deploy-to-production:
     uses: cbellee/photo-api/.github/workflows/deploy-backend-template.yml@main
@@ -170,6 +241,6 @@ jobs:
       photo-api-port: 8080
       resize-api-name: resize
       resize-api-port: 8080
-      photo-api-image: ${{ needs.gen-image-names-job.outputs.photoApiImage }}
-      resize-api-image: ${{ needs.gen-image-names-job.outputs.resizeApiImage }}
-      version: 1.0.0
+      photo-api-image: ${{ needs.build-photo-api-job.outputs.image }}
+      resize-api-image: ${{ needs.build-resize-api-job.outputs.image }}
+      version: ${{ github.sha }}

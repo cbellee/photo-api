@@ -1,3 +1,57 @@
+## GHCR image tagging policy
+
+The backend and companion SPA container workflows use the same policy:
+
+| Build source | Published tags |
+|---|---|
+| `main` | `latest`, `sha-<full-commit-sha>` |
+| Feature branch | `<sanitised-branch>`, `<sanitised-branch>-<full-commit-sha>` |
+| Git release tag `v1.2.3` | `1.2.3`, `sha-<full-commit-sha>` |
+| Pull request | Build/test only; no registry login or publishing |
+
+Only main updates `latest`. Release tags must use stable
+`vMAJOR.MINOR.PATCH` syntax (no leading zeroes, prerelease or build suffix).
+Other `v*` tags fail validation before publishing. Release builds do not
+deploy or move `latest`. Tags use the checked-out commit SHA, including
+annotated release tags. SHA and release tags are immutable by convention:
+do not move release tags or deliberately replace published versions.
+GHCR does not enforce immutability through these workflows.
+
+Pushes to `main` and `feature/**` branches trigger builds when relevant
+backend/container/workflow inputs change. Release tag pushes are not
+path-filtered. Manual runs also support other branches and valid release tags.
+For example, `feature/raw-image-uploads` publishes:
+
+| Image | Moving test tag | Commit-specific tag |
+|---|---|---|
+| `ghcr.io/cbellee/photo` | `feature-raw-image-uploads` | `feature-raw-image-uploads-<full-commit-sha>` |
+| `ghcr.io/cbellee/resize` | `feature-raw-image-uploads` | `feature-raw-image-uploads-<full-commit-sha>` |
+
+Backend branch tags are lowercased, invalid characters (including `/`) are
+replaced with `-`, leading dots/hyphens are removed, and the branch portion is
+limited to 80 characters to leave space for the commit SHA. Sanitised branch
+names can collide; use commit-specific tags or digests to identify exact builds.
+Reserved branch aliases (`latest`, `sha-*` and numeric semver names) receive a
+`branch-` prefix so they cannot overwrite main/release tags.
+
+```bash
+gh workflow run deploy-backend.yml \
+  --repo cbellee/photo-api --ref feature/raw-image-uploads
+```
+
+Only main runs the existing staging/production deployment jobs. These receive
+the exact `image@sha256:...` references produced by the builds, not moving tags.
+Native resize tests must pass before publishing the resize image.
+
+The companion SPA workflow publishes
+`ghcr.io/cbellee/photo-spa:feature-raw-image-uploads` and its own
+`feature-raw-image-uploads-<full-commit-sha>` tag. Configure a separate test deployment to
+use all three images. Each publishing job records its image digest in the
+GitHub Actions run summary. Moving tags can advance independently, so record
+all three digests together for a coordinated deployment. With moving tags,
+ensure test deployments pull the new image. The SPA container workflow only
+publishes; it does not deploy.
+
 ## RAW conversion tests
 
 Run focused unit/regression tests without native dependencies:
