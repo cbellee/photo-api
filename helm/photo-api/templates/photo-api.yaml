@@ -8,10 +8,6 @@ metadata:
     {{- include "photo-api.labels" . | nindent 4 }}
     {{- include "photo-api.selectorLabels" (dict "name" "photo-api" "context" $) | nindent 4 }}
 spec:
-  volumes:
-    - name: upload-temp
-      emptyDir:
-        sizeLimit: 512Mi
   type: {{ .Values.photoApi.service.type }}
   selector:
     {{- include "photo-api.selectorLabels" (dict "name" "photo-api" "context" $) | nindent 4 }}
@@ -38,6 +34,10 @@ spec:
         {{- include "photo-api.labels" . | nindent 8 }}
         {{- include "photo-api.selectorLabels" (dict "name" "photo-api" "context" $) | nindent 8 }}
     spec:
+      volumes:
+        - name: upload-temp
+          emptyDir:
+            sizeLimit: 512Mi
       {{- with .Values.photoApi.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
