@@ -1,0 +1,31 @@
+FROM golang:1.26-bookworm AS builder
+
+WORKDIR /build
+COPY ./api/go.mod ./api/go.sum ./
+RUN go mod download
+COPY ./api .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /server ./cmd/resize/
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libraw-bin \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY --from=builder /server ./server
+ENV OMP_NUM_THREADS=1 GOMEMLIMIT=256MiB
+USER 65532:65532
+EXPOSE 8081
+CMD ["./server"]
+
+FROM runtime AS test
+USER root
+COPY --from=builder /usr/local/go /usr/local/go
+ENV PATH="/usr/local/go/bin:${PATH}"
+WORKDIR /build
+COPY ./api/go.mod ./api/go.sum ./
+RUN go mod download
+COPY ./api .
+CMD ["go", "test", "./internal/rawimage", "./internal/handler", "./internal/utils", "./cmd/resize"]
+
+FROM runtime AS final

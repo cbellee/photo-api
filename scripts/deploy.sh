@@ -53,7 +53,7 @@ if [[ $localDockerBuild != 1 && $skipContainerBuild != 1 ]]; then
 	az acr build -r $ACR_NAME -t "$ACR_NAME.azurecr.io/$RESIZE_API_IMAGE" \
 		--build-arg SERVICE_NAME=$RESIZE_API_NAME \
 		--build-arg SERVICE_PORT=$RESIZE_API_PORT \
-		-f ./Dockerfile . &
+		-f ./Dockerfile-resize . &
 
 	# face API
 	# echo "Building image - TAG: '$ACR_NAME.azurecr.io/$FACE_API_IMAGE'"
@@ -85,7 +85,7 @@ elif [[ $localDockerBuild == 1 && $skipContainerBuild != 1 ]]; then
 	docker build -t "$ACR_NAME.azurecr.io/$RESIZE_API_IMAGE" \
 		--build-arg SERVICE_NAME=$RESIZE_API_NAME \
 		--build-arg SERVICE_PORT=$RESIZE_API_PORT \
-		-f ./Dockerfile .
+		-f ./Dockerfile-resize .
 	echo "Pushing image - TAG: '$ACR_NAME.azurecr.io/$RESIZE_API_IMAGE'"
 	docker push "$ACR_NAME.azurecr.io/$RESIZE_API_IMAGE"
 

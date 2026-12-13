@@ -25,7 +25,7 @@ services:
   resize-api:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile-resize
       network: host
       args:
         SERVICE_NAME: resize
@@ -45,6 +45,8 @@ services:
       MAX_IMAGE_HEIGHT: "1200"
       MAX_IMAGE_WIDTH: "1600"
       UPLOADS_QUEUE_BINDING: queue-uploads
+    mem_limit: 1g
+    cpus: 1
     network_mode: "service:resize-dapr"
     depends_on:
       rabbitmq:

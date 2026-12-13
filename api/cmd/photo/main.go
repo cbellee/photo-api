@@ -65,7 +65,7 @@ func main() {
 		UploadsContainerName: utils.GetEnvValue("UPLOADS_CONTAINER_NAME", "uploads"),
 		ImagesContainerName:  utils.GetEnvValue("IMAGES_CONTAINER_NAME", "images"),
 		StorageUrl:           storageUrl,
-		MemoryLimitMb:        32,
+		MemoryLimitMb:        1,
 		JwksURL:              utils.GetEnvValue("JWKS_URL", "https://0cd02bb5-3c24-4f77-8b19-99223d65aa67.ciamlogin.com/0cd02bb5-3c24-4f77-8b19-99223d65aa67/discovery/v2.0/keys?appid=689078c3-c0ad-4c10-a0d3-1c430c2e471d"),
 		RoleName:             utils.GetEnvValue("ROLE_NAME", "photo.upload"),
 		CorsOrigins:          strings.Split(utils.GetEnvValue("CORS_ORIGINS", "http://localhost:5173,https://photo-dev.bellee.net,https://photo.bellee.net"), ","),

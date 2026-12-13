@@ -2,17 +2,18 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"io"
 	"log/slog"
 	"net/http"
-	"reflect"
 	"strconv"
 	"time"
 
 	"github.com/cbellee/photo-api/internal/exif"
 	"github.com/cbellee/photo-api/internal/models"
+	"github.com/cbellee/photo-api/internal/rawimage"
 	"github.com/cbellee/photo-api/internal/storage"
 	"github.com/cbellee/photo-api/internal/utils"
 	"go.opentelemetry.io/otel/attribute"
@@ -56,11 +57,12 @@ func UploadHandler(store storage.BlobStore, cfg *Config) http.HandlerFunc {
 			return
 		}
 
-		// Keep files in memory rather than spilling to temp disk files.
-		// The container image is FROM scratch so /tmp does not exist.
-		// With the double-buffer copy eliminated and SPA concurrency
-		// capped at 3, worst-case RSS ≈ 3 × 32 MiB = 96 MiB which
-		// fits within the 0.5 Gi container memory limit.
+		maxBytes := cfg.MaxUploadBytes
+		if maxBytes <= 0 {
+			maxBytes = rawimage.MaxFileSize
+		}
+		// Allow bounded multipart overhead in addition to the file payload.
+		r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(1<<20))
 		memLimit := cfg.MemoryLimitMb << 20
 		slog.DebugContext(ctx, "parsing multipart form",
 			"memory_limit_bytes", memLimit,
@@ -78,9 +80,19 @@ func UploadHandler(store storage.BlobStore, cfg *Config) http.HandlerFunc {
 			)
 			span.SetStatus(codes.Error, "multipart parse failed")
 			span.RecordError(err)
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			status := http.StatusBadRequest
+			var sizeError *http.MaxBytesError
+			if errors.As(err, &sizeError) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
+		defer func() {
+			if err := r.MultipartForm.RemoveAll(); err != nil {
+				slog.ErrorContext(ctx, "removing multipart temporary files", "error", err)
+			}
+		}()
 		slog.DebugContext(ctx, "multipart form parsed",
 			"elapsed_ms", time.Since(parseStart).Milliseconds(),
 			"num_files", len(r.MultipartForm.File),
@@ -116,8 +128,22 @@ func UploadHandler(store storage.BlobStore, cfg *Config) http.HandlerFunc {
 			"description", truncate(it.Description, 100),
 		)
 
-		// Validate the declared content type.
-		if !allowedImageTypes[it.Type] {
+		fh, ok := r.MultipartForm.File["photo"]
+		if !ok || len(fh) != 1 {
+			slog.WarnContext(ctx, "upload rejected: expected one photo file")
+			span.SetStatus(codes.Error, "missing or multiple photo files")
+			http.Error(w, "exactly one photo file is required", http.StatusBadRequest)
+			return
+		}
+		if fh[0].Size > maxBytes {
+			slog.WarnContext(ctx, "upload rejected: file too large", "size", fh[0].Size, "limit", maxBytes)
+			span.SetStatus(codes.Error, "file too large")
+			http.Error(w, "Photo exceeds upload size limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		rawType := rawimage.ContentType(fh[0].Filename)
+		isRAW := rawType != ""
+		if (isRAW && !rawimage.AcceptsMIME(fh[0].Filename, it.Type)) || (!isRAW && !allowedImageTypes[it.Type]) {
 			slog.WarnContext(ctx, "upload rejected: unsupported image type",
 				"type", it.Type,
 				"allowed_types", allowedImageTypes,
@@ -127,14 +153,8 @@ func UploadHandler(store storage.BlobStore, cfg *Config) http.HandlerFunc {
 			return
 		}
 
-		fh, ok := r.MultipartForm.File["photo"]
-		if !ok || len(fh) == 0 {
-			slog.WarnContext(ctx, "upload rejected: missing photo file",
-				"available_file_fields", mapKeys(r.MultipartForm.File),
-			)
-			span.SetStatus(codes.Error, "missing photo file")
-			http.Error(w, "photo file is required", http.StatusBadRequest)
-			return
+		if isRAW {
+			it.Type = rawType
 		}
 
 		fileNameWithPrefix := fmt.Sprintf("%s/%s/%s", it.Collection, it.Album, fh[0].Filename)
@@ -174,7 +194,6 @@ func UploadHandler(store storage.BlobStore, cfg *Config) http.HandlerFunc {
 				"filename", fh[0].Filename,
 				"file_size", fh[0].Size,
 				"error", err,
-				"file_type", reflect.TypeOf(file).String(),
 			)
 			span.SetStatus(codes.Error, "file open failed")
 			span.RecordError(err)
@@ -193,7 +212,18 @@ func UploadHandler(store storage.BlobStore, cfg *Config) http.HandlerFunc {
 
 		// 1. Decode image dimensions (reads only the header bytes).
 		decodeStart := time.Now()
-		img, imgFormat, err := image.DecodeConfig(file)
+		var img image.Config
+		var imgFormat string
+		if isRAW {
+			header := make([]byte, 24)
+			_, err = io.ReadFull(file, header)
+			if err == nil {
+				err = rawimage.ValidateHeader(fh[0].Filename, header, fh[0].Size)
+			}
+			imgFormat = rawType
+		} else {
+			img, imgFormat, err = image.DecodeConfig(file)
+		}
 		if err != nil {
 			slog.ErrorContext(ctx, "error decoding image config",
 				"error", err,
@@ -226,7 +256,9 @@ func UploadHandler(store storage.BlobStore, cfg *Config) http.HandlerFunc {
 
 		exifStart := time.Now()
 		exifData := ""
-		exifData, err = exif.GetExifJSON(file)
+		if !isRAW {
+			exifData, err = exif.GetExifJSON(file)
+		}
 		if err != nil {
 			slog.WarnContext(ctx, "exif extraction failed (non-fatal)",
 				"error", err,
@@ -242,8 +274,10 @@ func UploadHandler(store storage.BlobStore, cfg *Config) http.HandlerFunc {
 		}
 
 		md := make(map[string]string)
-		md["height"] = fmt.Sprint(img.Height)
-		md["width"] = fmt.Sprint(img.Width)
+		if !isRAW {
+			md["height"] = fmt.Sprint(img.Height)
+			md["width"] = fmt.Sprint(img.Width)
+		}
 		md["size"] = strconv.Itoa(int(fh[0].Size))
 
 		if exifData != "" {

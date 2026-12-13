@@ -1,5 +1,54 @@
 # Kubernetes Deployment Manifests
 
+## RAW processing runtime
+
+Build the resize image using the native-runtime Dockerfile:
+
+```bash
+docker build -f Dockerfile-resize -t resize-api:latest .
+```
+
+Docker Compose, the backend workflow and deployment script use this Dockerfile.
+It packages Debian bookworm's patched `libraw-bin`, runs the Go service as a
+non-root user, and keeps Go statically linked without CGO. Rebuild runtime
+images regularly for distribution security updates.
+
+The resize worker processes one RAW job at a time; the Kubernetes/Helm and
+Compose memory limit is 1 GiB. Azure Container Apps defaults to 0.5 CPU / 1 GiB.
+This budgets for both Go and the decoder subprocess; `GOMEMLIMIT` alone does
+not bound native memory. A 40-million-sensor-pixel preflight and 60-second
+native timeout bound decoding work. The source download currently uses the
+existing buffered blob-store API; its actual size is checked after download,
+and an oversized declared RAW event is rejected before download.
+
+Upload requests spool files beyond 1 MiB to temporary storage and reject files
+over 128 MiB (129 MiB including multipart overhead). The static photo image
+now includes `/tmp`; both photo and resize pods mount a 512 MiB disk-backed
+`emptyDir` there, also supporting a read-only container root. If overriding
+security contexts, ensure the runtime user can write that volume. For custom
+read-only Docker/Container Apps deployments, likewise provide writable `/tmp`
+with enough space for originals and developed TIFF intermediates. Normal
+success, conversion failure and cancellation remove per-request/job files;
+an abrupt container termination relies on ephemeral-volume lifecycle cleanup.
+
+The supplied samples should each convert in under 15 seconds on one CPU with
+the complete pipeline inside 1 GiB. Verify new camera models against this
+budget before increasing pixel limits or processing concurrency.
+
+Any ingress/proxy upload limit must accommodate the 129 MiB multipart request;
+lower provider limits still apply. Upload HTTP 201 does not mean conversion
+succeeded. Conversion failures remain visible in structured logs and traces,
+with the existing queue ACK semantics; see [API behavior](./api.md#raw-uploads-cr2-and-rw2).
+
+**Host signal-permission limitation:** the development Docker host currently
+denies even a process signalling its own child (`permission denied`). Normal
+RAW conversions work, but the 60-second cancellation cannot forcibly stop a
+decoder on that host. `exec.CommandContext` requires child-signal permission;
+the strict timeout test exposes the failure. No container security policy is
+disabled by this feature. Until the host policy is corrected, use only trusted
+local samples there and monitor failed/stalled jobs. Use a runtime that permits
+child-process termination before accepting untrusted RAW uploads in production.
+
 This directory contains Kubernetes manifests that deploy the **photo-api** solution, translated from the project's `docker-compose.yml`. All resources are deployed into the `photo` namespace and managed via [Kustomize](https://kustomize.io/).
 
 ## Architecture Overview

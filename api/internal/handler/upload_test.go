@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -21,6 +22,69 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUploadHandler_RAWAndLimits(t *testing.T) {
+	cr2 := make([]byte, 64)
+	copy(cr2, []byte{'I', 'I', 42, 0, 16, 0, 0, 0, 'C', 'R', 2, 0})
+	rw2 := append([]byte{73, 73, 85, 0, 24, 0, 0, 0, 0x88, 0xe7, 0x74, 0xd8, 0xf8, 0x25, 0x1d, 0x4d, 0x94, 0x7a, 0x6e, 0x77, 0x82, 0x2b, 0x5d, 0x6a}, make([]byte, 40)...)
+	for _, tt := range []struct {
+		name, mime, savedType string
+		data                  []byte
+		status                int
+		limit                 int64
+	}{
+		{"sample.CR2", "image/x-canon-cr2", "image/x-canon-cr2", cr2, 201, 1024},
+		{"sample.cR2", "", "image/x-canon-cr2", cr2, 201, 1024},
+		{"sample.RW2", "application/octet-stream", "image/x-panasonic-rw2", rw2, 201, 1024},
+		{"sample.rw2", "image/tiff", "image/x-panasonic-rw2", rw2, 201, 1024},
+		{"wrong.CR2", "", "", rw2, 400, 1024},
+		{"truncated.CR2", "", "", cr2[:10], 400, 1024},
+		{"wrong.CR2", "image/jpeg", "", cr2, 415, 1024},
+		{"ordinary.bin", "application/octet-stream", "", cr2, 415, 1024},
+		{"large.CR2", "", "", cr2, 413, 32},
+		{"large-body.CR2", "", "", make([]byte, (1<<20)+1025), 413, 1024},
+	} {
+		t.Run(tt.name+"/"+tt.mime, func(t *testing.T) {
+			tempDir := t.TempDir()
+			t.Setenv("TMPDIR", tempDir)
+			body := new(bytes.Buffer)
+			writer := multipart.NewWriter(body)
+			md, err := json.Marshal(models.ImageTags{Collection: "c", Album: "a", Type: tt.mime, AlbumImage: true})
+			require.NoError(t, err)
+			require.NoError(t, writer.WriteField("metadata", string(md)))
+			part, err := writer.CreateFormFile("photo", tt.name)
+			require.NoError(t, err)
+			_, err = part.Write(tt.data)
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			store := &storage.MockBlobStore{}
+			cfg := testConfig()
+			cfg.MemoryLimitMb = 0 // Force spill-to-disk, including rejected requests.
+			cfg.MaxUploadBytes = tt.limit
+			req := httptest.NewRequest(http.MethodPost, "/api/upload", body)
+			req.Header.Set("Content-Type", writer.FormDataContentType())
+			response := httptest.NewRecorder()
+			UploadHandler(store, cfg).ServeHTTP(response, req)
+			require.Equal(t, tt.status, response.Code, response.Body.String())
+			if tt.status == http.StatusCreated {
+				require.Len(t, store.SaveBlobCalls, 1)
+				saved := store.SaveBlobCalls[0]
+				require.Equal(t, tt.data, saved.Data)
+				require.Equal(t, tt.savedType, saved.ContentType)
+				require.Equal(t, "c/a/"+tt.name, saved.BlobName)
+				require.Equal(t, "true", saved.Tags["albumImage"])
+				require.NotContains(t, saved.Metadata, "width")
+				require.NotContains(t, saved.Metadata, "height")
+				require.NotContains(t, saved.Metadata, "exifData")
+			} else {
+				require.Empty(t, store.SaveBlobCalls)
+			}
+			remaining, err := os.ReadDir(tempDir)
+			require.NoError(t, err)
+			require.Empty(t, remaining, "multipart temporary files must be removed")
+		})
+	}
+}
 
 // ── UploadHandler tests ─────────────────────────────────────────────
 

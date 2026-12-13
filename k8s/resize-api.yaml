@@ -48,11 +48,18 @@ spec:
         dapr.io/app-protocol: "grpc"
         dapr.io/log-level: "info"
     spec:
+      volumes:
+        - name: raw-temp
+          emptyDir:
+            sizeLimit: 512Mi
       containers:
         # ── Application container ──
         - name: resize-api
           image: resize-api:latest       # replace with your registry image
           imagePullPolicy: IfNotPresent
+          volumeMounts:
+            - name: raw-temp
+              mountPath: /tmp
           ports:
             - containerPort: 8081
               name: http
@@ -76,7 +83,7 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 128Mi
+              memory: 256Mi
             limits:
               cpu: "1"
-              memory: 512Mi
+              memory: 1Gi

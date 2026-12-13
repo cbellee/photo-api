@@ -13,6 +13,7 @@ type Config struct {
 	ImagesContainerName  string
 	StorageUrl           string
 	MemoryLimitMb        int64
+	MaxUploadBytes       int64
 	JwksURL              string
 	RoleName             string
 	CorsOrigins          []string

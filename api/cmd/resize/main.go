@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
 	"time"
 
@@ -78,6 +79,12 @@ func main() {
 	}
 
 	// ── Create handler ──────────────────────────────────────────────
+	for _, binary := range []string{"raw-identify", "dcraw_emu"} {
+		if _, err := exec.LookPath(binary); err != nil {
+			slog.Error("required LibRaw executable unavailable; use Dockerfile-resize", "binary", binary, "error", err)
+			os.Exit(1)
+		}
+	}
 	h := NewHandler(store, cfg)
 
 	// ── Dapr service ────────────────────────────────────────────────

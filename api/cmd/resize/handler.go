@@ -6,12 +6,16 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/cbellee/photo-api/internal/exif"
 	"github.com/cbellee/photo-api/internal/models"
+	"github.com/cbellee/photo-api/internal/rawimage"
 	"github.com/cbellee/photo-api/internal/storage"
 	"github.com/cbellee/photo-api/internal/utils"
 	"github.com/dapr/go-sdk/service/common"
@@ -31,13 +35,15 @@ type blobRef struct {
 
 // Handler processes resize events from the Dapr binding.
 type Handler struct {
-	store storage.BlobStore
-	cfg   *Config
+	store     storage.BlobStore
+	cfg       *Config
+	decodeRAW rawDecodeFunc
+	rawSlot   chan struct{}
 }
 
 // NewHandler creates a new resize Handler.
 func NewHandler(store storage.BlobStore, cfg *Config) *Handler {
-	return &Handler{store: store, cfg: cfg}
+	return &Handler{store: store, cfg: cfg, decodeRAW: decodeRAW, rawSlot: make(chan struct{}, 1)}
 }
 
 // Resize is the Dapr binding invocation handler for image-resize events.
@@ -80,10 +86,26 @@ func (h *Handler) Resize(ctx context.Context, in *common.BindingEvent) (out []by
 	)
 	slog.InfoContext(ctx, "processing blob", "container", ref.container, "path", ref.path, "album", ref.album, "collection", ref.collection)
 
+	isRAW := rawimage.ContentType(ref.path) != ""
+	if isRAW {
+		select {
+		case h.rawSlot <- struct{}{}:
+			defer func() { <-h.rawSlot }()
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for RAW processing slot: %w", ctx.Err())
+		}
+		if int64(evt.Data.ContentLength) > rawimage.MaxFileSize {
+			return nil, fmt.Errorf("RAW event exceeds upload size limit")
+		}
+	}
+
 	// Download the source blob.
 	blobBytes, err := h.store.GetBlob(ctx, ref.path, ref.container)
 	if err != nil {
 		return nil, fmt.Errorf("downloading blob %s: %w", ref.path, err)
+	}
+	if isRAW && int64(len(blobBytes)) > rawimage.MaxFileSize {
+		return nil, fmt.Errorf("RAW blob %s exceeds upload size limit", ref.path)
 	}
 
 	// Event payloads may omit ContentType; detect it from the bytes so
@@ -99,10 +121,45 @@ func (h *Handler) Resize(ctx context.Context, in *common.BindingEvent) (out []by
 	if err != nil {
 		return nil, fmt.Errorf("getting blob metadata for %s: %w", ref.path, err)
 	}
-	metadata["ContentType"] = contentType
+	metadata = maps.Clone(metadata)
+	if metadata == nil {
+		metadata = make(map[string]string)
+	}
 
 	// Resize the image.
-	imgBytes, err := utils.ResizeImage(blobBytes, contentType, ref.path, h.cfg.MaxImageHeight, h.cfg.MaxImageWidth)
+	outputPath := ref.path
+	var imgBytes []byte
+	if isRAW {
+		if err := rawimage.ValidateHeader(ref.path, blobBytes, int64(len(blobBytes))); err != nil {
+			return nil, fmt.Errorf("validating RAW %s: %w", ref.path, err)
+		}
+		start := time.Now()
+		src, decodeErr := h.decodeRAW(ctx, blobBytes, ref.path)
+		if decodeErr != nil {
+			return nil, fmt.Errorf("decoding RAW %s: %w", ref.path, decodeErr)
+		}
+		imgBytes, err = encodeRAWJPEG(src, h.cfg.MaxImageHeight, h.cfg.MaxImageWidth)
+		slog.InfoContext(ctx, "RAW conversion completed", "path", ref.path, "elapsed_ms", time.Since(start).Milliseconds(), "success", err == nil)
+		outputPath += ".jpg"
+		contentType = "image/jpeg"
+		tags = maps.Clone(tags)
+		if tags == nil {
+			tags = make(map[string]string)
+		}
+		tags["name"] = utils.StripInvalidTagCharacters(outputPath)
+		tags["orientation"] = "0"
+		metadata["sourceblob"] = ref.path
+		metadata["sourcecontainer"] = ref.container
+		metadata["sourcecontenttype"] = rawimage.ContentType(ref.path)
+		exifJSON, exifErr := exif.GetExifJSON(bytes.NewReader(blobBytes))
+		if exifErr != nil {
+			slog.WarnContext(ctx, "RAW EXIF extraction unavailable", "path", ref.path, "error", exifErr)
+		} else {
+			setImageMetadata(metadata, "ExifData", exifJSON)
+		}
+	} else {
+		imgBytes, err = utils.ResizeImage(blobBytes, contentType, ref.path, h.cfg.MaxImageHeight, h.cfg.MaxImageWidth)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("resizing image %s: %w", ref.path, err)
 	}
@@ -115,17 +172,27 @@ func (h *Handler) Resize(ctx context.Context, in *common.BindingEvent) (out []by
 	slog.InfoContext(ctx, "resized image", "path", ref.path, "height", imgCfg.Height, "width", imgCfg.Width, "bytes", len(imgBytes))
 
 	// Enrich metadata with the new dimensions.
-	metadata["Size"] = strconv.Itoa(len(imgBytes))
-	metadata["Height"] = fmt.Sprint(imgCfg.Height)
-	metadata["Width"] = fmt.Sprint(imgCfg.Width)
+	setImageMetadata(metadata, "ContentType", contentType)
+	setImageMetadata(metadata, "Size", strconv.Itoa(len(imgBytes)))
+	setImageMetadata(metadata, "Height", fmt.Sprint(imgCfg.Height))
+	setImageMetadata(metadata, "Width", fmt.Sprint(imgCfg.Width))
 
 	// Save the resized image to the images container.
-	err = h.store.SaveBlob(ctx, bytes.NewReader(imgBytes), int64(len(imgBytes)), ref.path, h.cfg.ImagesContainerName, tags, metadata, contentType)
+	err = h.store.SaveBlob(ctx, bytes.NewReader(imgBytes), int64(len(imgBytes)), outputPath, h.cfg.ImagesContainerName, tags, metadata, contentType)
 	if err != nil {
 		return nil, fmt.Errorf("saving resized blob %s: %w", ref.path, err)
 	}
 
 	return nil, nil
+}
+
+func setImageMetadata(metadata map[string]string, key, value string) {
+	for existing := range metadata {
+		if strings.EqualFold(existing, key) {
+			delete(metadata, existing)
+		}
+	}
+	metadata[key] = value
 }
 
 // parseBlobRef decomposes an Azure Blob Storage URL into its constituent parts.

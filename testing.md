@@ -1,3 +1,82 @@
+## RAW conversion tests
+
+Run focused unit/regression tests without native dependencies:
+
+```bash
+cd api
+go test ./internal/rawimage ./internal/handler ./internal/utils ./cmd/resize
+```
+
+The native sample test skips unless `RAW_TEST_IMAGE_DIR` is set. The native
+corrupt-input test skips unless `raw-identify` is installed. CI also runs the
+focused suite in the LibRaw-equipped test image, including native corruption
+handling; personal sample photographs are not included in CI or git.
+
+To run the upload-to-JPEG integration tests against local samples, from the
+repository root:
+
+```bash
+docker build --target test -f Dockerfile-resize -t photo-raw-tests .
+mkdir -p /tmp/photo-raw-results
+docker run --rm --memory 1g --cpus 1 \
+  -e RAW_TEST_IMAGE_DIR=/samples \
+  -e RAW_TEST_OUTPUT_DIR=/results \
+  -v "$PWD/media/raw-test-images:/samples:ro" \
+  -v /tmp/photo-raw-results:/results \
+  photo-raw-tests \
+  go test -count=1 -v ./cmd/resize -run 'TestRAWPipelineSamples|TestDecodeRAW_CorruptNative'
+```
+
+Alternatively install your distribution's patched `libraw-bin` package and run
+the same Go tests locally with `RAW_TEST_IMAGE_DIR` pointing at the sample
+directory. Both `raw-identify` and `dcraw_emu` must be on PATH.
+
+Tests exercise the actual upload and binding handlers with a mock blob store
+and real LibRaw conversion, checking byte-for-byte original preservation,
+JPEG validity, filenames/types/tags/metadata, output bounds, sample orientation
+and temporary-file cleanup. Queue transport, live Azure storage and face
+detection are not exercised by this test. Each supplied sample has a
+15-second conversion budget on one CPU; run within the 1 GiB container limit
+to check the combined Go/native resource budget.
+
+Samples are local-only under `media/raw-test-images` and excluded from git and
+the Docker build context. Pass them read-only at test runtime. Generated JPEGs
+remain in the selected output directory; do not delete user samples or outputs
+during cleanup.
+
+The initial sample set is Canon EOS 7D CR2 and Panasonic DMC-G3 RW2, each with a
+portrait and landscape image. The tested Debian bookworm LibRaw package is
+`0.20.2-2.1+deb12u2` (distribution security patches included). The Go wrapper
+trial failed against this native API (`output_flags` is unavailable), so the
+worker uses the LibRaw CLI rather than adding a CGO dependency. Newer camera
+models may require a newer stable, patched LibRaw runtime and new sample tests.
+
+The strict `TestRAWCommand_TimeoutAndOutputLimit` additionally requires
+permission to signal child processes. It passes on the host but the current
+development Docker host denies signals, so this test fails in that environment
+instead of silently claiming timeout enforcement works. The sample-specific
+container command above still validates real conversions. Do not disable the
+Docker security policy merely to make the test pass; see the
+[runtime limitation](./k8s.md#raw-processing-runtime).
+
+### Verified sample results
+
+| Input | Output JPEG dimensions |
+|---|---|
+| `IMG_2327.CR2` | 799 x 1200 (portrait) |
+| `IMG_2354.CR2` | 1600 x 1065 (landscape) |
+| `P1020564.RW2` | 1596 x 1200 (landscape) |
+| `P1020567.RW2` | 902 x 1200 (portrait) |
+
+With the production runtime's non-root user, read-only root filesystem,
+512 MiB writable `/tmp`, `GOMEMLIMIT=256MiB`, one CPU and 1 GiB memory limit,
+the integrated sample cases took approximately 2.2-2.7 seconds each.
+The container peaked at 439 MiB with no memory-limit or OOM events. Output
+metadata was approximately 1.3-1.5 KiB, below Azure's 8 KiB limit.
+Checksums of all four original files remained unchanged.
+
+## Existing test-suite overview
+
 I've significantly expanded your Go photo API unit test suite with comprehensive coverage improvements. Here's what was accomplished:
 
 ### 📊 **Coverage Improvement**

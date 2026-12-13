@@ -8,6 +8,10 @@ metadata:
     {{- include "photo-api.labels" . | nindent 4 }}
     {{- include "photo-api.selectorLabels" (dict "name" "resize-api" "context" $) | nindent 4 }}
 spec:
+  volumes:
+    - name: raw-temp
+      emptyDir:
+        sizeLimit: 512Mi
   type: {{ .Values.resizeApi.service.type }}
   selector:
     {{- include "photo-api.selectorLabels" (dict "name" "resize-api" "context" $) | nindent 4 }}
@@ -58,6 +62,9 @@ spec:
         - name: resize-api
           image: "{{ .Values.resizeApi.image.repository }}:{{ .Values.resizeApi.image.tag }}"
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          volumeMounts:
+            - name: raw-temp
+              mountPath: /tmp
           ports:
             - containerPort: {{ .Values.resizeApi.service.port }}
               name: http

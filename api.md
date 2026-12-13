@@ -1,5 +1,49 @@
 # Photo API — Refactoring Changelog
 
+## RAW uploads (CR2 and RW2)
+
+`POST /api/upload` accepts Canon `.CR2` and Panasonic `.RW2` files
+(case-insensitive) in the existing multipart `photo` field, with the usual JSON
+`metadata` field. Authentication and collection/album tags are unchanged.
+
+Accepted RAW metadata MIME values are `image/x-canon-cr2` / `image/cr2` for CR2,
+`image/x-panasonic-rw2` / `image/rw2` for RW2, or an empty value,
+`application/octet-stream`, `image/tiff`, or `image/x-raw`. Generic MIME values
+are accepted only with a supported extension and matching camera-container
+signature. Renaming a JPEG or ordinary TIFF to `.CR2` is not sufficient.
+
+- Maximum file size: **128 MiB**; maximum multipart request: **129 MiB**.
+  Oversized requests return HTTP 413.
+- HTTP 201 means the original was stored in `uploads`, not that asynchronous
+  conversion completed. Camera support and full file integrity are checked by
+  the resize worker. Dimensions and EXIF are omitted at upload for RAW files.
+- The worker develops sensor data using LibRaw, camera white balance and sRGB;
+  it does not substitute the embedded JPEG preview.
+- The original is retained byte-for-byte. `collection/album/IMG_0001.CR2`
+  produces `collection/album/IMG_0001.CR2.jpg` in `images`, with `image/jpeg`,
+  quality 90, camera rotation applied once, and no upscaling. Output fits both
+  configured image dimensions. `.RW2` follows the same naming rule.
+- Retaining the source extension avoids collisions with ordinary
+  `IMG_0001.jpg` uploads. Repeated source events use the same derivative key;
+  existing overwrite semantics apply, not exactly-once processing.
+- Derivative metadata contains actual output dimensions/size/content type,
+  `sourceblob`, `sourcecontainer` and `sourcecontenttype`. Original EXIF is
+  retained as metadata where supported by the existing EXIF reader; it is not
+  copied into JPEG bytes. Source provenance refers to the upload location,
+  even after an album or collection is renamed.
+- Processing is limited to one RAW job per worker, 40 million sensor pixels
+  and a 60-second native processing deadline (enforcement requires permission
+  to terminate child processes; see the documented development-host limitation).
+  Permanent failures are logged and
+  traced; the existing queue ACK behavior is unchanged. There is no conversion
+  status endpoint or automatic retry/replay guarantee.
+
+Build resize with [Dockerfile-resize](./Dockerfile-resize), not the static
+generic Dockerfile. See [testing](./testing.md#raw-conversion-tests) for native
+tests and [deployment requirements](./k8s.md#raw-processing-runtime).
+The companion photo SPA supports RAW file selection, canonical MIME metadata
+and placeholder previews; deploy its updated build alongside this backend.
+
 ## Overview
 
 The `cmd/photo` service was refactored from a single 612-line `main.go` (with all handlers, helpers, auth logic, and global state) into a clean package structure with dependency injection, centralised error handling, and comprehensive behavioural tests.

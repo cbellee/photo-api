@@ -45,3 +45,6 @@ Thumbs.db
 
 # Data directory (local dev blobs + SQLite)
 /data/
+
+# Local camera samples (never commit originals or their EXIF metadata).
+/media/raw-test-images/
